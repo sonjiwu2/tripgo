@@ -2,6 +2,7 @@ package positions
 
 import (
 	"context"
+	"runtime/debug"
 	"time"
 
 	"go.opentelemetry.io/otel"
@@ -16,11 +17,17 @@ func (p *Pool) worker(ctx context.Context) {
 			return
 		}
 		p.handle(ctx, item)
-		p.queue.finish(item.trip.ID)
 	}
 }
 
 func (p *Pool) handle(ctx context.Context, item job) {
+	defer p.queue.finish(item.trip.ID)
+	defer func() {
+		if err := recover(); err != nil {
+			p.log.ErrorContext(ctx, "паника при запросе координаты", "trip_id", item.trip.ID, "panic", err, "stack", string(debug.Stack()))
+		}
+	}()
+
 	p.busy.Add(1)
 	defer p.busy.Add(-1)
 
