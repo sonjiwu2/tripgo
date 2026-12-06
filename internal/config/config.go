@@ -55,7 +55,7 @@ type Position struct {
 }
 
 type Push struct {
-	URL     string
+	Addr    string
 	Timeout time.Duration
 }
 
@@ -98,7 +98,7 @@ func Load() (Config, error) {
 			ScanBatchSize: int(src.count("POSITION_SCAN_BATCH_SIZE", "100")),
 		},
 		Push: Push{
-			URL:     src.text("PUSH_HTTP_URL"),
+			Addr:    src.text("PUSH_GRPC_ADDR"),
 			Timeout: src.duration("PUSH_REQUEST_TIMEOUT", "1s"),
 		},
 	}

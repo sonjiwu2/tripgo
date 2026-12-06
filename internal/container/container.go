@@ -2,6 +2,7 @@ package container
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net/http"
 	"sync"
@@ -64,6 +65,12 @@ func New(ctx, work context.Context, cfg config.Config) (*App, error) {
 		return nil, err
 	}
 
+	pushDuration, err := telemetry.NewRPCHistogram("rpc.client.duration")
+	if err != nil {
+		_ = shutdown(ctx)
+		return nil, err
+	}
+
 	pool, err := postgres.NewPool(ctx, cfg.DB)
 	if err != nil {
 		_ = shutdown(ctx)
@@ -82,7 +89,12 @@ func New(ctx, work context.Context, cfg config.Config) (*App, error) {
 	loaded := tripget.New(repo)
 	saved := possaveuc.New(points, tx, meters.PositionsSaved)
 	listed := poslistuc.New(points, repo)
-	gateway := push.New(cfg.Push.URL, cfg.Push.Timeout)
+	gateway, err := push.New(cfg.Push.Addr, cfg.Push.Timeout, pushDuration)
+	if err != nil {
+		pool.Close()
+		_ = shutdown(ctx)
+		return nil, err
+	}
 	poller := positions.New(log, points, gateway, positions.Config{
 		Interval:    cfg.Position.CheckInterval,
 		Stale:       cfg.Position.StaleAfter,
@@ -120,8 +132,7 @@ func New(ctx, work context.Context, cfg config.Config) (*App, error) {
 			IdleTimeout:       cfg.HTTP.IdleTimeout,
 		},
 		close: func(ctx context.Context) error {
-			err := shutdown(ctx)
-			gateway.Close()
+			err := errors.Join(shutdown(ctx), gateway.Close())
 			pool.Close()
 			return err
 		},
