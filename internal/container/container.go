@@ -6,8 +6,12 @@ import (
 	"net/http"
 	"sync"
 
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/health"
+
 	"github.com/sonjiwu2/tripgo/internal/config"
 	"github.com/sonjiwu2/tripgo/internal/gateway/push"
+	tripgrpc "github.com/sonjiwu2/tripgo/internal/grpc/trip"
 	poslist "github.com/sonjiwu2/tripgo/internal/http/position/list"
 	possave "github.com/sonjiwu2/tripgo/internal/http/position/save"
 	"github.com/sonjiwu2/tripgo/internal/http/probe"
@@ -30,6 +34,8 @@ import (
 
 type App struct {
 	Server    *http.Server
+	GRPC      *grpc.Server
+	Health    *health.Server
 	Log       *slog.Logger
 	positions *positions.Pool
 
@@ -47,6 +53,12 @@ func New(ctx, work context.Context, cfg config.Config) (*App, error) {
 	}
 
 	meters, err := telemetry.NewMeters()
+	if err != nil {
+		_ = shutdown(ctx)
+		return nil, err
+	}
+
+	rpcDuration, err := telemetry.NewRPCHistogram("rpc.server.duration")
 	if err != nil {
 		_ = shutdown(ctx)
 		return nil, err
@@ -92,7 +104,11 @@ func New(ctx, work context.Context, cfg config.Config) (*App, error) {
 		probe.New(pool, cfg.DB.QueryTimeout),
 	)
 
+	grpcServer, healthServer := tripgrpc.New(log, rpcDuration, created, loaded, finished, saved, poller, listed)
+
 	return &App{
+		GRPC:      grpcServer,
+		Health:    healthServer,
 		Log:       log,
 		positions: poller,
 		Server: &http.Server{

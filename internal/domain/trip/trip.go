@@ -91,8 +91,5 @@ func idOK(raw string) bool {
 }
 
 func coordsOK(lat, lon float64) bool {
-	if lat < -90 || lat > 90 {
-		return false
-	}
-	return lon >= -180 && lon <= 180
+	return lat >= -90 && lat <= 90 && lon >= -180 && lon <= 180
 }

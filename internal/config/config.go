@@ -10,6 +10,7 @@ import (
 )
 
 type Config struct {
+	GRPCAddr string
 	HTTP     HTTP
 	Log      Log
 	DB       DB
@@ -65,6 +66,7 @@ type settings struct {
 func Load() (Config, error) {
 	var src settings
 	cfg := Config{
+		GRPCAddr: src.text("GRPC_ADDR"),
 		HTTP: HTTP{
 			Addr:              src.text("HTTP_ADDR"),
 			ShutdownTimeout:   src.duration("SHUTDOWN_TIMEOUT"),

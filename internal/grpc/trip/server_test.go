@@ -1,0 +1,170 @@
+package trip_test
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"go.opentelemetry.io/otel/metric/noop"
+	"go.uber.org/mock/gomock"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	healthv1 "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/status"
+	"google.golang.org/grpc/test/bufconn"
+	"google.golang.org/protobuf/types/known/timestamppb"
+
+	domaintrip "github.com/sonjiwu2/tripgo/internal/domain/trip"
+	tripv1 "github.com/sonjiwu2/tripgo/internal/generated/trip/v1"
+	tripgrpc "github.com/sonjiwu2/tripgo/internal/grpc/trip"
+	"github.com/sonjiwu2/tripgo/internal/model"
+)
+
+type fixture struct {
+	client   tripv1.TripServiceClient
+	creator  *MockCreator
+	getter   *MockGetter
+	finisher *MockFinisher
+	saver    *MockSaver
+	waiting  *MockWaiting
+	reader   *MockReader
+}
+
+func setup(t *testing.T) (fixture, *grpc.ClientConn) {
+	t.Helper()
+	ctrl := gomock.NewController(t)
+	f := fixture{
+		creator: NewMockCreator(ctrl), getter: NewMockGetter(ctrl), finisher: NewMockFinisher(ctrl),
+		saver: NewMockSaver(ctrl), waiting: NewMockWaiting(ctrl), reader: NewMockReader(ctrl),
+	}
+	listener := bufconn.Listen(1 << 20)
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	server, _ := tripgrpc.New(log, noop.Float64Histogram{}, f.creator, f.getter, f.finisher, f.saver, f.waiting, f.reader)
+	done := make(chan struct{})
+	go func() { defer close(done); _ = server.Serve(listener) }()
+	t.Cleanup(func() { server.GracefulStop(); <-done })
+	conn, err := grpc.NewClient("passthrough:///test", grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return listener.DialContext(ctx) }),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	f.client = tripv1.NewTripServiceClient(conn)
+	return f, conn
+}
+
+func TestTripMethods(t *testing.T) {
+	f, conn := setup(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	at := time.Now().UTC()
+	id, user, driver := uuid.NewString(), uuid.NewString(), uuid.NewString()
+	item := domaintrip.Trip{ID: id, UserID: user, DriverID: driver, Price: 900, Status: domaintrip.StatusActive, StartedAt: at}
+	point := domaintrip.Point{ID: 1, TripID: id, Longitude: 2, Latitude: 1, RecordedAt: at}
+	coords := &tripv1.Coordinates{Latitude: 1, Longitude: 2}
+	create := &tripv1.CreateTripRequest{UserId: user, DriverId: driver, StartPoint: coords, EndPoint: coords, Price: 900}
+	add := &tripv1.AddPositionRequest{TripId: id, Coordinates: coords, RecordedAt: timestamppb.New(at)}
+	completed := item
+	completed.Status = domaintrip.StatusCompleted
+	completed.FinishedAt = &at
+
+	f.creator.EXPECT().Create(gomock.Any(), model.Draft{
+		UserID: user, DriverID: driver, Price: 900,
+		StartLatitude: 1, StartLongitude: 2, EndLatitude: 1, EndLongitude: 2,
+	}).Return(item, nil)
+	f.getter.EXPECT().Get(gomock.Any(), id).Return(item, nil)
+	f.finisher.EXPECT().Finish(gomock.Any(), id).Return(completed, nil)
+	f.saver.EXPECT().Save(gomock.Any(), id, 1.0, 2.0, at).Return(point, nil)
+	f.waiting.EXPECT().Forget(gomock.Any(), id)
+	f.reader.EXPECT().List(gomock.Any(), id).Return([]domaintrip.Point{
+		{ID: 2, TripID: id, RecordedAt: at.Add(-time.Second)},
+		point,
+		{ID: 3, TripID: id, RecordedAt: at},
+	}, nil)
+
+	made, err := f.client.CreateTrip(ctx, create)
+	if err != nil || made.GetId() != id || made.GetPrice() != 900 {
+		t.Fatalf("CreateTrip = %v, %v", made, err)
+	}
+	got, err := f.client.GetTrip(ctx, &tripv1.GetTripRequest{TripId: id})
+	if err != nil || got.GetStatus() != tripv1.TripStatus_TRIP_STATUS_ACTIVE || !got.GetStartedAt().AsTime().Equal(at) {
+		t.Fatalf("GetTrip = %v, %v", got, err)
+	}
+	saved, err := f.client.AddPosition(ctx, add)
+	if err != nil || saved.GetId() != point.ID || saved.GetCoordinates().GetLongitude() != 2 {
+		t.Fatalf("AddPosition = %v, %v", saved, err)
+	}
+	list, err := f.client.ListPositions(ctx, &tripv1.ListPositionsRequest{TripId: id, From: timestamppb.New(at), To: timestamppb.New(at), Limit: 1})
+	if err != nil || len(list.GetPositions()) != 1 || list.GetPositions()[0].GetId() != point.ID {
+		t.Fatalf("ListPositions = %v, %v", list, err)
+	}
+	done, err := f.client.FinishTrip(ctx, &tripv1.FinishTripRequest{TripId: id})
+	if err != nil || done.GetStatus() != tripv1.TripStatus_TRIP_STATUS_COMPLETED || !done.GetFinishedAt().AsTime().Equal(at) {
+		t.Fatalf("FinishTrip = %v, %v", done, err)
+	}
+	health, err := healthv1.NewHealthClient(conn).Check(ctx, &healthv1.HealthCheckRequest{Service: tripv1.TripService_ServiceDesc.ServiceName})
+	if err != nil || health.GetStatus() != healthv1.HealthCheckResponse_SERVING {
+		t.Fatalf("Check = %v, %v", health, err)
+	}
+}
+
+func TestTripErrors(t *testing.T) {
+	f, _ := setup(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	id := uuid.NewString()
+	coords := &tripv1.Coordinates{}
+	tests := []struct {
+		err  error
+		code codes.Code
+	}{
+		{&domaintrip.FieldError{Field: "price", Reason: "invalid"}, codes.InvalidArgument},
+		{domaintrip.ErrTripNotFound, codes.NotFound},
+		{domaintrip.ErrTripCompleted, codes.FailedPrecondition},
+		{domaintrip.ErrDriverBusy, codes.AlreadyExists},
+		{errors.New("private db error"), codes.Internal},
+	}
+	for _, tt := range tests {
+		t.Run(tt.code.String(), func(t *testing.T) {
+			wrapped := fmt.Errorf("operation: %w", tt.err)
+			f.creator.EXPECT().Create(gomock.Any(), gomock.Any()).Return(domaintrip.Trip{}, wrapped)
+			f.getter.EXPECT().Get(gomock.Any(), id).Return(domaintrip.Trip{}, wrapped)
+			f.finisher.EXPECT().Finish(gomock.Any(), id).Return(domaintrip.Trip{}, wrapped)
+			f.saver.EXPECT().Save(gomock.Any(), id, gomock.Any(), gomock.Any(), gomock.Any()).Return(domaintrip.Point{}, wrapped)
+			f.reader.EXPECT().List(gomock.Any(), id).Return(nil, wrapped)
+
+			_, createErr := f.client.CreateTrip(ctx, &tripv1.CreateTripRequest{StartPoint: coords, EndPoint: coords})
+			_, getErr := f.client.GetTrip(ctx, &tripv1.GetTripRequest{TripId: id})
+			_, finishErr := f.client.FinishTrip(ctx, &tripv1.FinishTripRequest{TripId: id})
+			_, addErr := f.client.AddPosition(ctx, &tripv1.AddPositionRequest{TripId: id, Coordinates: coords})
+			_, listErr := f.client.ListPositions(ctx, &tripv1.ListPositionsRequest{TripId: id})
+			for i, err := range []error{createErr, getErr, finishErr, addErr, listErr} {
+				if status.Code(err) != tt.code || status.Convert(err).Message() == "private db error" {
+					t.Fatalf("метод %d: %v, ожидаю %v", i, err, tt.code)
+				}
+			}
+		})
+	}
+	t.Run("invalid id", func(t *testing.T) {
+		_, err := f.client.GetTrip(ctx, &tripv1.GetTripRequest{TripId: "bad"})
+		if status.Code(err) != codes.InvalidArgument {
+			t.Fatal(err)
+		}
+	})
+	t.Run("panic", func(t *testing.T) {
+		f.getter.EXPECT().Get(gomock.Any(), id).Do(func(context.Context, string) { panic("private") })
+		_, err := f.client.GetTrip(ctx, &tripv1.GetTripRequest{TripId: id})
+		if status.Code(err) != codes.Internal {
+			t.Fatal(err)
+		}
+	})
+}
