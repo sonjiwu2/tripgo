@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"sync"
 
+	"github.com/twmb/franz-go/pkg/kgo"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/health"
 
@@ -20,6 +21,7 @@ import (
 	triphttp "github.com/sonjiwu2/tripgo/internal/http/trip/create"
 	finishhttp "github.com/sonjiwu2/tripgo/internal/http/trip/finish"
 	gethttp "github.com/sonjiwu2/tripgo/internal/http/trip/get"
+	"github.com/sonjiwu2/tripgo/internal/infra/kafka"
 	"github.com/sonjiwu2/tripgo/internal/infra/postgres"
 	"github.com/sonjiwu2/tripgo/internal/infra/postgres/transaction"
 	"github.com/sonjiwu2/tripgo/internal/infra/telemetry"
@@ -85,7 +87,7 @@ func New(ctx, work context.Context, cfg config.Config) (*App, error) {
 
 	tx := transaction.NewTxManager(pool, cfg.DB.QueryTimeout)
 	created := tripcreate.New(repo, tx, log, meters.Created)
-	finished := tripfinish.New(repo, tx, log, meters.Completed)
+	finish := tripfinish.New(repo, tx, log, meters.Completed)
 	loaded := tripget.New(repo)
 	saved := possaveuc.New(points, tx, meters.PositionsSaved)
 	listed := poslistuc.New(points, repo)
@@ -95,6 +97,23 @@ func New(ctx, work context.Context, cfg config.Config) (*App, error) {
 		_ = shutdown(ctx)
 		return nil, err
 	}
+	broker, err := kgo.NewClient(kgo.SeedBrokers(cfg.Kafka.Brokers...))
+	if err != nil {
+		_ = gateway.Close()
+		pool.Close()
+		_ = shutdown(ctx)
+		return nil, err
+	}
+	producer, err := kafka.NewProducer(broker, log, cfg.Kafka.EventsTopic, cfg.Kafka.Timeout)
+	if err != nil {
+		broker.Close()
+		_ = gateway.Close()
+		pool.Close()
+		_ = shutdown(ctx)
+		return nil, err
+	}
+	finished := tripfinish.PublishAfterFinish(finish, producer)
+
 	poller := positions.New(log, points, gateway, positions.Config{
 		Interval:    cfg.Position.CheckInterval,
 		Stale:       cfg.Position.StaleAfter,
@@ -133,6 +152,7 @@ func New(ctx, work context.Context, cfg config.Config) (*App, error) {
 		},
 		close: func(ctx context.Context) error {
 			err := errors.Join(shutdown(ctx), gateway.Close())
+			broker.Close()
 			pool.Close()
 			return err
 		},

@@ -1,0 +1,79 @@
+package kafka
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/twmb/franz-go/pkg/kgo"
+	"go.opentelemetry.io/otel"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace"
+	"go.uber.org/mock/gomock"
+
+	domaintrip "github.com/sonjiwu2/tripgo/internal/domain/trip"
+)
+
+func TestTripCompletedEvent(t *testing.T) {
+	previousTracer := otel.GetTracerProvider()
+	spans := tracetest.NewSpanRecorder()
+	tracer := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(spans))
+	otel.SetTracerProvider(tracer)
+	t.Cleanup(func() {
+		otel.SetTracerProvider(previousTracer)
+		_ = tracer.Shutdown(context.WithoutCancel(t.Context()))
+	})
+	ctx, parent := tracer.Tracer("test").Start(t.Context(), "finish")
+	defer parent.End()
+	broker := NewMockwriter(gomock.NewController(t))
+	producer, err := NewProducer(broker, slog.New(slog.NewTextHandler(io.Discard, nil)), "trip.events.v1", time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Date(2026, 11, 23, 12, 0, 0, 0, time.FixedZone("MSK", 3*3600))
+	end := start.Add(time.Minute)
+	item := domaintrip.Trip{
+		ID: uuid.NewString(), UserID: uuid.NewString(), DriverID: uuid.NewString(),
+		Price: 19, StartedAt: start, FinishedAt: &end,
+	}
+	var published trace.SpanContext
+	broker.EXPECT().ProduceSync(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(ctx context.Context, records ...*kgo.Record) kgo.ProduceResults {
+			r := records[0]
+			if r.Topic != "trip.events.v1" || string(r.Key) != item.ID {
+				t.Fatalf("record = %+v", r)
+			}
+			var event TripCompletedEvent
+			if err := json.Unmarshal(r.Value, &event); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := uuid.Parse(event.EventID); err != nil {
+				t.Fatal(err)
+			}
+			if event.TripID != item.ID || event.UserID != item.UserID || event.DriverID != item.DriverID || event.Price != item.Price ||
+				!event.StartedAt.Equal(start) || !event.FinishedAt.Equal(end) || event.StartedAt.Location() != time.UTC ||
+				event.FinishedAt.Location() != time.UTC || event.OccurredAt.IsZero() || event.OccurredAt.Location() != time.UTC {
+				t.Fatalf("event = %+v", event)
+			}
+			headers := Headers{Record: r}
+			if event.EventType != completedType || headers.Get("event_type") != completedType ||
+				headers.Get("event_id") != event.EventID || headers.Get("content-type") != "application/json" {
+				t.Fatalf("headers = %+v", r.Headers)
+			}
+			published = trace.SpanContextFromContext(ctx)
+			return kgo.ProduceResults{{Record: r, Err: errors.New("broker unavailable")}}
+		},
+	)
+	producer.TripCompleted(ctx, item)
+	ended := spans.Ended()
+	if len(ended) != 1 || ended[0].Name() != "publish" || ended[0].SpanContext().SpanID() != published.SpanID() ||
+		ended[0].Parent().SpanID() != parent.SpanContext().SpanID() {
+		t.Fatalf("spans = %v", ended)
+	}
+}

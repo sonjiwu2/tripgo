@@ -10,6 +10,7 @@ import (
 )
 
 type Config struct {
+	Kafka    Kafka
 	GRPCAddr string
 	HTTP     HTTP
 	Log      Log
@@ -59,6 +60,12 @@ type Push struct {
 	Timeout time.Duration
 }
 
+type Kafka struct {
+	Brokers     []string
+	EventsTopic string
+	Timeout     time.Duration
+}
+
 type settings struct {
 	err error
 }
@@ -66,6 +73,11 @@ type settings struct {
 func Load() (Config, error) {
 	var src settings
 	cfg := Config{
+		Kafka: Kafka{
+			Brokers:     src.list("BROKER_BROKERS"),
+			EventsTopic: src.text("TRIP_EVENTS_TOPIC", "trip.events.v1"),
+			Timeout:     src.duration("BROKER_REQUEST_TIMEOUT", "3s"),
+		},
 		GRPCAddr: src.text("GRPC_ADDR"),
 		HTTP: HTTP{
 			Addr:              src.text("HTTP_ADDR"),
@@ -211,4 +223,20 @@ func (s *settings) logLevel(name string) slog.Level {
 		s.err = fmt.Errorf("%s=%q, ожидается debug, info, warn или error", name, raw)
 		return slog.LevelInfo
 	}
+}
+
+func (s *settings) list(name string) []string {
+	raw := s.text(name)
+	if s.err != nil {
+		return nil
+	}
+	items := strings.Split(raw, ",")
+	for i, item := range items {
+		items[i] = strings.TrimSpace(item)
+		if items[i] == "" {
+			s.err = fmt.Errorf("%s содержит пустой адрес", name)
+			return nil
+		}
+	}
+	return items
 }
