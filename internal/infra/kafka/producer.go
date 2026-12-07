@@ -23,7 +23,7 @@ const completedType = "trip.completed"
 //go:generate go tool mockgen -source producer.go -destination mocks_test.go -package kafka
 
 type writer interface {
-	ProduceSync(context.Context, ...*kgo.Record) kgo.ProduceResults
+	TryProduce(context.Context, *kgo.Record, func(*kgo.Record, error))
 }
 
 type Producer struct {
@@ -86,7 +86,8 @@ func (p *Producer) publishEvent(ctx context.Context, event TripCompletedEvent) e
 }
 
 func (p *Producer) Send(ctx context.Context, record *kgo.Record) error {
-	destination := attribute.String("messaging.destination.name", record.Topic)
+	topic := record.Topic
+	destination := attribute.String("messaging.destination.name", topic)
 	ctx, span := otel.Tracer("tripgo.kafka").Start(ctx, "publish", trace.WithSpanKind(trace.SpanKindProducer), trace.WithAttributes(destination))
 	defer span.End()
 
@@ -94,12 +95,19 @@ func (p *Producer) Send(ctx context.Context, record *kgo.Record) error {
 	defer cancel()
 
 	started := time.Now()
-	err := p.kafka.ProduceSync(ctx, record).FirstErr()
+	sent := make(chan error, 1)
+	p.kafka.TryProduce(ctx, record, func(_ *kgo.Record, err error) { sent <- err })
+	var err error
+	select {
+	case err = <-sent:
+	case <-ctx.Done():
+		err = ctx.Err()
+	}
 	p.duration.Record(ctx, time.Since(started).Seconds(), metric.WithAttributes(destination))
 	if err != nil {
 		span.RecordError(err)
 		span.SetStatus(codes.Error, "publish")
-		return fmt.Errorf("публикация в %s: %w", record.Topic, err)
+		return fmt.Errorf("публикация в %s: %w", topic, err)
 	}
 	return nil
 }

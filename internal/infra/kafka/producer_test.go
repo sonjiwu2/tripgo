@@ -43,9 +43,8 @@ func TestTripCompletedEvent(t *testing.T) {
 		Price: 19, StartedAt: start, FinishedAt: &end,
 	}
 	var published trace.SpanContext
-	broker.EXPECT().ProduceSync(gomock.Any(), gomock.Any()).DoAndReturn(
-		func(ctx context.Context, records ...*kgo.Record) kgo.ProduceResults {
-			r := records[0]
+	broker.EXPECT().TryProduce(gomock.Any(), gomock.Any(), gomock.Any()).Do(
+		func(ctx context.Context, r *kgo.Record, done func(*kgo.Record, error)) {
 			if r.Topic != "trip.events.v1" || string(r.Key) != item.ID {
 				t.Fatalf("record = %+v", r)
 			}
@@ -67,7 +66,7 @@ func TestTripCompletedEvent(t *testing.T) {
 				t.Fatalf("headers = %+v", r.Headers)
 			}
 			published = trace.SpanContextFromContext(ctx)
-			return kgo.ProduceResults{{Record: r, Err: errors.New("broker unavailable")}}
+			done(r, errors.New("broker unavailable"))
 		},
 	)
 	producer.TripCompleted(ctx, item)
@@ -76,4 +75,22 @@ func TestTripCompletedEvent(t *testing.T) {
 		ended[0].Parent().SpanID() != parent.SpanContext().SpanID() {
 		t.Fatalf("spans = %v", ended)
 	}
+}
+
+func TestSendStopsWaitingForBrokerAtDeadline(t *testing.T) {
+	broker := NewMockwriter(gomock.NewController(t))
+	producer, err := NewProducer(broker, slog.New(slog.NewTextHandler(io.Discard, nil)), "trip.events.v1", time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var complete func(*kgo.Record, error)
+	broker.EXPECT().TryProduce(gomock.Any(), gomock.Any(), gomock.Any()).Do(
+		func(_ context.Context, _ *kgo.Record, done func(*kgo.Record, error)) { complete = done },
+	)
+	record := &kgo.Record{Topic: "trip.events.v1"}
+	if err := producer.Send(t.Context(), record); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal(err)
+	}
+	complete(record, nil)
 }

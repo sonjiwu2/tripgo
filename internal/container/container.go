@@ -12,6 +12,7 @@ import (
 	"google.golang.org/grpc/health"
 
 	"github.com/sonjiwu2/tripgo/internal/config"
+	"github.com/sonjiwu2/tripgo/internal/consumer/tripcommands"
 	"github.com/sonjiwu2/tripgo/internal/gateway/push"
 	tripgrpc "github.com/sonjiwu2/tripgo/internal/grpc/trip"
 	poslist "github.com/sonjiwu2/tripgo/internal/http/position/list"
@@ -36,11 +37,13 @@ import (
 )
 
 type App struct {
-	Server    *http.Server
-	GRPC      *grpc.Server
-	Health    *health.Server
-	Log       *slog.Logger
-	positions *positions.Pool
+	Server       *http.Server
+	GRPC         *grpc.Server
+	Health       *health.Server
+	Log          *slog.Logger
+	positions    *positions.Pool
+	stopConsumer context.CancelFunc
+	consumerDone <-chan struct{}
 
 	once  sync.Once
 	err   error
@@ -97,7 +100,11 @@ func New(ctx, work context.Context, cfg config.Config) (*App, error) {
 		_ = shutdown(ctx)
 		return nil, err
 	}
-	broker, err := kgo.NewClient(kgo.SeedBrokers(cfg.Kafka.Brokers...))
+	broker, err := kgo.NewClient(
+		kgo.SeedBrokers(cfg.Kafka.Brokers...),
+		kgo.RecordDeliveryTimeout(cfg.Kafka.Timeout),
+		kgo.MaxBufferedRecords(128),
+	)
 	if err != nil {
 		_ = gateway.Close()
 		pool.Close()
@@ -112,6 +119,26 @@ func New(ctx, work context.Context, cfg config.Config) (*App, error) {
 		_ = shutdown(ctx)
 		return nil, err
 	}
+	commands := tripcreate.ForCommands(created, repo)
+	commandHandler, err := tripcommands.NewHandler(commands, producer, log, cfg.Kafka.DLQTopic)
+	if err != nil {
+		broker.Close()
+		_ = gateway.Close()
+		pool.Close()
+		_ = shutdown(ctx)
+		return nil, err
+	}
+	if err := kafka.WatchLag(broker, cfg.Kafka.Group, cfg.Kafka.CommandsTopic, cfg.Kafka.Timeout); err != nil {
+		log.Error("метрика consumer lag не включилась", "err", err)
+	}
+	consumer := kafka.NewConsumer(cfg.Kafka.Brokers, cfg.Kafka.Group, cfg.Kafka.CommandsTopic, cfg.Kafka.Timeout, commandHandler, log)
+	consumerCtx, stopConsumer := context.WithCancel(work)
+	consumerDone := make(chan struct{})
+	go func() {
+		defer close(consumerDone)
+		consumer.Run(consumerCtx)
+	}()
+
 	finished := tripfinish.PublishAfterFinish(finish, producer)
 
 	poller := positions.New(log, points, gateway, positions.Config{
@@ -138,10 +165,12 @@ func New(ctx, work context.Context, cfg config.Config) (*App, error) {
 	grpcServer, healthServer := tripgrpc.New(log, rpcDuration, created, loaded, finished, saved, poller, listed)
 
 	return &App{
-		GRPC:      grpcServer,
-		Health:    healthServer,
-		Log:       log,
-		positions: poller,
+		stopConsumer: stopConsumer,
+		consumerDone: consumerDone,
+		GRPC:         grpcServer,
+		Health:       healthServer,
+		Log:          log,
+		positions:    poller,
 		Server: &http.Server{
 			Addr:              cfg.HTTP.Addr,
 			Handler:           router.Routes(handler, log, meters.HTTPDuration, meters.HTTPActive),
@@ -160,10 +189,14 @@ func New(ctx, work context.Context, cfg config.Config) (*App, error) {
 }
 
 func (a *App) Stop(ctx context.Context) error {
-	if a.positions == nil {
-		return nil
+	a.stopConsumer()
+	err := a.positions.Stop(ctx)
+	select {
+	case <-a.consumerDone:
+		return err
+	case <-ctx.Done():
+		return errors.Join(err, ctx.Err())
 	}
-	return a.positions.Stop(ctx)
 }
 
 func (a *App) Close(ctx context.Context) error {

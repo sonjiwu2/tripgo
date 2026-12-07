@@ -61,9 +61,12 @@ type Push struct {
 }
 
 type Kafka struct {
-	Brokers     []string
-	EventsTopic string
-	Timeout     time.Duration
+	CommandsTopic string
+	DLQTopic      string
+	Group         string
+	Brokers       []string
+	EventsTopic   string
+	Timeout       time.Duration
 }
 
 type settings struct {
@@ -74,9 +77,12 @@ func Load() (Config, error) {
 	var src settings
 	cfg := Config{
 		Kafka: Kafka{
-			Brokers:     src.list("BROKER_BROKERS"),
-			EventsTopic: src.text("TRIP_EVENTS_TOPIC", "trip.events.v1"),
-			Timeout:     src.duration("BROKER_REQUEST_TIMEOUT", "3s"),
+			CommandsTopic: src.text("TRIP_COMMANDS_TOPIC", "trip.commands.v1"),
+			DLQTopic:      src.text("TRIP_COMMANDS_DLQ_TOPIC", "trip.commands.v1.dlq"),
+			Group:         src.text("CONSUMER_GROUP", "trip-service"),
+			Brokers:       src.list("BROKER_BROKERS"),
+			EventsTopic:   src.text("TRIP_EVENTS_TOPIC", "trip.events.v1"),
+			Timeout:       src.duration("BROKER_REQUEST_TIMEOUT", "3s"),
 		},
 		GRPCAddr: src.text("GRPC_ADDR"),
 		HTTP: HTTP{
