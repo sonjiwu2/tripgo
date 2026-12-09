@@ -13,12 +13,13 @@ import (
 
 	"github.com/sonjiwu2/tripgo/internal/config"
 	"github.com/sonjiwu2/tripgo/internal/container"
+	"github.com/sonjiwu2/tripgo/internal/infra/telemetry"
 )
 
 func main() {
 	cfg, err := config.Load()
 	if err != nil {
-		slog.New(slog.NewJSONHandler(os.Stderr, nil)).Error("конфиг не прочитан", "err", err)
+		telemetry.NewLogger(slog.LevelError, "trip-service").Error("конфиг не прочитан", "err", err)
 		os.Exit(1)
 	}
 
@@ -26,6 +27,7 @@ func main() {
 }
 
 func run(cfg config.Config) int {
+	log := telemetry.NewLogger(cfg.Log.Level, cfg.OTEL.ServiceName)
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	work, stopWork := context.WithCancel(context.Background())
@@ -34,14 +36,14 @@ func run(cfg config.Config) int {
 	var listenerConfig net.ListenConfig
 	grpcListener, err := listenerConfig.Listen(ctx, "tcp", cfg.GRPCAddr)
 	if err != nil {
-		slog.New(slog.NewJSONHandler(os.Stdout, nil)).Error("не удалось открыть порт gRPC", "err", err)
+		log.ErrorContext(ctx, "не удалось открыть порт gRPC", "err", err)
 		return 1
 	}
 	defer grpcListener.Close()
 
 	app, err := container.New(ctx, work, cfg)
 	if err != nil {
-		slog.New(slog.NewJSONHandler(os.Stderr, nil)).Error("не удалось собрать сервис", "err", err)
+		log.ErrorContext(ctx, "не удалось собрать сервис", "err", err)
 		return 1
 	}
 
@@ -95,6 +97,7 @@ func run(cfg config.Config) int {
 }
 
 func stopServers(ctx context.Context, app *container.App) error {
+	app.DropStreams()
 	app.Health.Shutdown()
 	grpcDone := make(chan struct{})
 	go func() {

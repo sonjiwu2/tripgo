@@ -66,25 +66,85 @@ func recoverRequest(log *slog.Logger) grpc.UnaryServerInterceptor {
 func mapErrors(log *slog.Logger) grpc.UnaryServerInterceptor {
 	return func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, next grpc.UnaryHandler) (any, error) {
 		out, err := next(ctx, req)
-		if err == nil {
-			return out, nil
+		if err != nil {
+			return nil, statusError(ctx, log, err)
 		}
-		var field *domaintrip.FieldError
-		switch {
-		case errors.As(err, &field):
-			return nil, status.Error(codes.InvalidArgument, field.Error())
-		case errors.Is(err, domaintrip.ErrTripNotFound):
-			return nil, status.Error(codes.NotFound, domaintrip.ErrTripNotFound.Error())
-		case errors.Is(err, domaintrip.ErrTripCompleted):
-			return nil, status.Error(codes.FailedPrecondition, domaintrip.ErrTripCompleted.Error())
-		case errors.Is(err, domaintrip.ErrDriverBusy):
-			return nil, status.Error(codes.AlreadyExists, domaintrip.ErrDriverBusy.Error())
-		default:
-			if _, ok := status.FromError(err); ok {
-				return nil, err
+		return out, nil
+	}
+}
+
+func recoverStream(log *slog.Logger) grpc.StreamServerInterceptor {
+	return func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) (err error) {
+		defer func() {
+			if p := recover(); p != nil {
+				log.ErrorContext(ss.Context(), "паника в gRPC", "method", info.FullMethod, "panic", p, "stack", string(debug.Stack()))
+				err = status.Error(codes.Internal, "внутренняя ошибка")
 			}
-			log.ErrorContext(ctx, "gRPC запрос не обработан", "err", err)
-			return nil, status.Error(codes.Internal, "внутренняя ошибка")
+		}()
+		return handler(srv, ss)
+	}
+}
+
+type tracedStream struct {
+	grpc.ServerStream
+	ctx context.Context
+}
+
+func (s tracedStream) Context() context.Context {
+	return s.ctx
+}
+
+func traceStream(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+	incoming, _ := metadata.FromIncomingContext(ss.Context())
+	ctx := otel.GetTextMapPropagator().Extract(ss.Context(), telemetry.Metadata(incoming))
+	ctx, span := otel.Tracer("tripgo.grpc").Start(ctx, info.FullMethod, trace.WithSpanKind(trace.SpanKindServer))
+	defer span.End()
+
+	err := handler(srv, tracedStream{ServerStream: ss, ctx: ctx})
+	span.SetAttributes(telemetry.RPCAttributes(info.FullMethod, status.Code(err))...)
+	if err != nil {
+		span.SetStatus(otelcodes.Error, status.Code(err).String())
+	}
+	return err
+}
+
+func observeStream(log *slog.Logger, hist metric.Float64Histogram) grpc.StreamServerInterceptor {
+	return func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+		started := time.Now()
+		err := handler(srv, ss)
+		elapsed := time.Since(started)
+		code := status.Code(err)
+		hist.Record(ss.Context(), elapsed.Seconds(), metric.WithAttributes(telemetry.RPCAttributes(info.FullMethod, code)...))
+		log.InfoContext(ss.Context(), "gRPC запрос", "method", info.FullMethod, "code", code.String(), "elapsed", elapsed)
+		return err
+	}
+}
+
+func mapStream(log *slog.Logger) grpc.StreamServerInterceptor {
+	return func(srv any, ss grpc.ServerStream, _ *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+		return statusError(ss.Context(), log, handler(srv, ss))
+	}
+}
+
+func statusError(ctx context.Context, log *slog.Logger, err error) error {
+	if err == nil {
+		return nil
+	}
+	var field *domaintrip.FieldError
+	switch {
+	case errors.As(err, &field):
+		return status.Error(codes.InvalidArgument, field.Error())
+	case errors.Is(err, domaintrip.ErrTripNotFound):
+		return status.Error(codes.NotFound, domaintrip.ErrTripNotFound.Error())
+	case errors.Is(err, domaintrip.ErrTripCompleted):
+		return status.Error(codes.FailedPrecondition, domaintrip.ErrTripCompleted.Error())
+	case errors.Is(err, domaintrip.ErrDriverBusy):
+		return status.Error(codes.AlreadyExists, domaintrip.ErrDriverBusy.Error())
+	default:
+		if _, ok := status.FromError(err); ok {
+			return err
 		}
+		log.ErrorContext(ctx, "gRPC запрос не обработан", "err", err)
+		return status.Error(codes.Internal, "внутренняя ошибка")
 	}
 }

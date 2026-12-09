@@ -7,11 +7,14 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"runtime"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/metric/noop"
+	"go.uber.org/goleak"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -24,6 +27,7 @@ import (
 	domaintrip "github.com/sonjiwu2/tripgo/internal/domain/trip"
 	tripv1 "github.com/sonjiwu2/tripgo/internal/generated/trip/v1"
 	tripgrpc "github.com/sonjiwu2/tripgo/internal/grpc/trip"
+	"github.com/sonjiwu2/tripgo/internal/grpc/trip/watch"
 	"github.com/sonjiwu2/tripgo/internal/model"
 )
 
@@ -35,9 +39,15 @@ type fixture struct {
 	saver    *MockSaver
 	waiting  *MockWaiting
 	reader   *MockReader
+	live     *watch.Hub
 }
 
 func setup(t *testing.T) (fixture, *grpc.ClientConn) {
+	t.Helper()
+	return setupWithTelemetry(t, slog.New(slog.NewTextHandler(io.Discard, nil)), noop.Float64Histogram{})
+}
+
+func setupWithTelemetry(t *testing.T, log *slog.Logger, duration metric.Float64Histogram) (fixture, *grpc.ClientConn) {
 	t.Helper()
 	ctrl := gomock.NewController(t)
 	f := fixture{
@@ -45,8 +55,8 @@ func setup(t *testing.T) (fixture, *grpc.ClientConn) {
 		saver: NewMockSaver(ctrl), waiting: NewMockWaiting(ctrl), reader: NewMockReader(ctrl),
 	}
 	listener := bufconn.Listen(1 << 20)
-	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	server, _ := tripgrpc.New(log, noop.Float64Histogram{}, f.creator, f.getter, f.finisher, f.saver, f.waiting, f.reader)
+	f.live = watch.New()
+	server, _ := tripgrpc.New(log, duration, f.creator, f.getter, f.finisher, f.saver, f.waiting, f.reader, f.live)
 	done := make(chan struct{})
 	go func() { defer close(done); _ = server.Serve(listener) }()
 	t.Cleanup(func() { server.GracefulStop(); <-done })
@@ -165,6 +175,121 @@ func TestTripErrors(t *testing.T) {
 		_, err := f.client.GetTrip(ctx, &tripv1.GetTripRequest{TripId: id})
 		if status.Code(err) != codes.Internal {
 			t.Fatal(err)
+		}
+	})
+}
+
+func TestWatchTripPositions(t *testing.T) {
+	t.Cleanup(func() { goleak.VerifyNone(t) })
+	f, _ := setup(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	id := uuid.NewString()
+	at := time.Now().UTC()
+
+	t.Run("invalid id", func(t *testing.T) {
+		stream, err := f.client.WatchTripPositions(ctx, &tripv1.WatchTripPositionsRequest{TripId: "bad"})
+		if err == nil {
+			_, err = stream.Recv()
+		}
+		if status.Code(err) != codes.InvalidArgument {
+			t.Fatal(err)
+		}
+	})
+	t.Run("not found", func(t *testing.T) {
+		f.getter.EXPECT().Get(gomock.Any(), id).Return(domaintrip.Trip{}, domaintrip.ErrTripNotFound)
+		stream, err := f.client.WatchTripPositions(ctx, &tripv1.WatchTripPositionsRequest{TripId: id})
+		if err == nil {
+			_, err = stream.Recv()
+		}
+		if status.Code(err) != codes.NotFound {
+			t.Fatal(err)
+		}
+	})
+	t.Run("finished", func(t *testing.T) {
+		f.getter.EXPECT().Get(gomock.Any(), id).Return(domaintrip.Trip{ID: id, Status: domaintrip.StatusCompleted}, nil)
+		stream, err := f.client.WatchTripPositions(ctx, &tripv1.WatchTripPositionsRequest{TripId: id})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = stream.Recv(); !errors.Is(err, io.EOF) {
+			t.Fatal(err)
+		}
+	})
+	t.Run("point and finish", func(t *testing.T) {
+		f.getter.EXPECT().Get(gomock.Any(), id).Return(domaintrip.Trip{ID: id, Status: domaintrip.StatusActive}, nil)
+		stream, err := f.client.WatchTripPositions(ctx, &tripv1.WatchTripPositionsRequest{TripId: id})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := make(chan *tripv1.Position, 1)
+		failed := make(chan error, 1)
+		go func() {
+			point, err := stream.Recv()
+			if err != nil {
+				failed <- err
+				return
+			}
+			got <- point
+		}()
+		point := domaintrip.Point{ID: 7, TripID: id, Latitude: 1, Longitude: 2, RecordedAt: at}
+		for !f.live.Publish(point) {
+			select {
+			case err := <-failed:
+				t.Fatal(err)
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			default:
+				runtime.Gosched()
+			}
+		}
+		select {
+		case err := <-failed:
+			t.Fatal(err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case item := <-got:
+			if item.GetId() != 7 || item.GetCoordinates().GetLongitude() != 2 {
+				t.Fatalf("точка = %v", item)
+			}
+		}
+		f.live.CloseTrip(id)
+		for {
+			_, err := stream.Recv()
+			if errors.Is(err, io.EOF) {
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+	t.Run("client cancel", func(t *testing.T) {
+		another := uuid.NewString()
+		f.getter.EXPECT().Get(gomock.Any(), another).Return(domaintrip.Trip{ID: another, Status: domaintrip.StatusActive}, nil)
+		watchCtx, stop := context.WithCancel(ctx)
+		stream, err := f.client.WatchTripPositions(watchCtx, &tripv1.WatchTripPositionsRequest{TripId: another})
+		if err != nil {
+			t.Fatal(err)
+		}
+		marker := domaintrip.Point{ID: 3, TripID: another, Latitude: 1, Longitude: 2, RecordedAt: at}
+		for !f.live.Publish(marker) {
+			select {
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			default:
+				runtime.Gosched()
+			}
+		}
+		stop()
+		for {
+			_, err = stream.Recv()
+			if status.Code(err) == codes.Canceled {
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
 		}
 	})
 }

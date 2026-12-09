@@ -15,6 +15,7 @@ import (
 	"github.com/sonjiwu2/tripgo/internal/consumer/tripcommands"
 	"github.com/sonjiwu2/tripgo/internal/gateway/push"
 	tripgrpc "github.com/sonjiwu2/tripgo/internal/grpc/trip"
+	"github.com/sonjiwu2/tripgo/internal/grpc/trip/watch"
 	poslist "github.com/sonjiwu2/tripgo/internal/http/position/list"
 	possave "github.com/sonjiwu2/tripgo/internal/http/position/save"
 	"github.com/sonjiwu2/tripgo/internal/http/probe"
@@ -42,6 +43,7 @@ type App struct {
 	Health       *health.Server
 	Log          *slog.Logger
 	positions    *positions.Pool
+	live         *watch.Hub
 	stopConsumer context.CancelFunc
 	consumerDone <-chan struct{}
 
@@ -82,6 +84,7 @@ func New(ctx, work context.Context, cfg config.Config) (*App, error) {
 		return nil, err
 	}
 
+	live := watch.New()
 	repo := triprepo.New(pool, cfg.DB.QueryTimeout)
 	if err = telemetry.WatchActive(log, repo); err != nil {
 		log.Error("счётчик активных поездок не включился", "err", err)
@@ -92,7 +95,7 @@ func New(ctx, work context.Context, cfg config.Config) (*App, error) {
 	created := tripcreate.New(repo, tx, log, meters.Created)
 	finish := tripfinish.New(repo, tx, log, meters.Completed)
 	loaded := tripget.New(repo)
-	saved := possaveuc.New(points, tx, meters.PositionsSaved)
+	saved := watch.Notify(possaveuc.New(points, tx, meters.PositionsSaved), live)
 	listed := poslistuc.New(points, repo)
 	gateway, err := push.New(cfg.Push.Addr, cfg.Push.Timeout, pushDuration)
 	if err != nil {
@@ -139,7 +142,7 @@ func New(ctx, work context.Context, cfg config.Config) (*App, error) {
 		consumer.Run(consumerCtx)
 	}()
 
-	finished := tripfinish.PublishAfterFinish(finish, producer)
+	finished := watch.AfterFinish(tripfinish.PublishAfterFinish(finish, producer), live)
 
 	poller := positions.New(log, points, gateway, positions.Config{
 		Interval:    cfg.Position.CheckInterval,
@@ -162,11 +165,12 @@ func New(ctx, work context.Context, cfg config.Config) (*App, error) {
 		probe.New(pool, cfg.DB.QueryTimeout),
 	)
 
-	grpcServer, healthServer := tripgrpc.New(log, rpcDuration, created, loaded, finished, saved, poller, listed)
+	grpcServer, healthServer := tripgrpc.New(log, rpcDuration, created, loaded, finished, saved, poller, listed, live)
 
 	return &App{
 		stopConsumer: stopConsumer,
 		consumerDone: consumerDone,
+		live:         live,
 		GRPC:         grpcServer,
 		Health:       healthServer,
 		Log:          log,
@@ -186,6 +190,12 @@ func New(ctx, work context.Context, cfg config.Config) (*App, error) {
 			return err
 		},
 	}, nil
+}
+
+func (a *App) DropStreams() {
+	if a.live != nil {
+		a.live.Close()
+	}
 }
 
 func (a *App) Stop(ctx context.Context) error {

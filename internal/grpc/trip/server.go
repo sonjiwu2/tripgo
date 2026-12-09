@@ -16,6 +16,7 @@ import (
 	"github.com/sonjiwu2/tripgo/internal/grpc/trip/finishtrip"
 	"github.com/sonjiwu2/tripgo/internal/grpc/trip/gettrip"
 	"github.com/sonjiwu2/tripgo/internal/grpc/trip/listpositions"
+	"github.com/sonjiwu2/tripgo/internal/grpc/trip/watch"
 )
 
 type base struct {
@@ -29,6 +30,7 @@ type service struct {
 	finishHandler
 	addHandler
 	listHandler
+	watchHandler
 }
 
 type (
@@ -37,14 +39,18 @@ type (
 	finishHandler = finishtrip.Handler
 	addHandler    = addposition.Handler
 	listHandler   = listpositions.Handler
+	watchHandler  = watch.Handler
 )
 
-func New(log *slog.Logger, duration metric.Float64Histogram, created contract.Creator, loaded contract.Getter, finished contract.Finisher, saved contract.Saver, waiting contract.Waiting, listed contract.Reader) (*grpc.Server, *health.Server) {
-	server := grpc.NewServer(grpc.ChainUnaryInterceptor(traceRequest, measure(duration), accessLog(log), recoverRequest(log), mapErrors(log)))
+func New(log *slog.Logger, duration metric.Float64Histogram, created contract.Creator, loaded contract.Getter, finished contract.Finisher, saved contract.Saver, waiting contract.Waiting, listed contract.Reader, live *watch.Hub) (*grpc.Server, *health.Server) {
+	server := grpc.NewServer(
+		grpc.ChainUnaryInterceptor(traceRequest, measure(duration), accessLog(log), recoverRequest(log), mapErrors(log)),
+		grpc.ChainStreamInterceptor(traceStream, observeStream(log, duration), recoverStream(log), mapStream(log)),
+	)
 	tripv1.RegisterTripServiceServer(server, service{
 		createHandler: createHandler{Trips: created}, getHandler: getHandler{Trips: loaded},
 		finishHandler: finishHandler{Trips: finished}, addHandler: addHandler{Points: saved, Waiting: waiting},
-		listHandler: listHandler{Points: listed},
+		listHandler: listHandler{Points: listed}, watchHandler: watchHandler{Trips: loaded, Live: live},
 	})
 	healthServer := health.NewServer()
 	healthv1.RegisterHealthServer(server, healthServer)
