@@ -13,6 +13,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
 	domaintrip "github.com/sonjiwu2/tripgo/internal/domain/trip"
@@ -20,6 +21,8 @@ import (
 )
 
 func traceRequest(ctx context.Context, req any, info *grpc.UnaryServerInfo, next grpc.UnaryHandler) (any, error) {
+	incoming, _ := metadata.FromIncomingContext(ctx)
+	ctx = otel.GetTextMapPropagator().Extract(ctx, telemetry.Metadata(incoming))
 	ctx, span := otel.Tracer("tripgo.grpc").Start(ctx, info.FullMethod, trace.WithSpanKind(trace.SpanKindServer))
 	defer span.End()
 	out, err := next(ctx, req)

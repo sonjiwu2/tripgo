@@ -16,6 +16,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	domaintrip "github.com/sonjiwu2/tripgo/internal/domain/trip"
+	"github.com/sonjiwu2/tripgo/internal/infra/kafka"
 	"github.com/sonjiwu2/tripgo/internal/model"
 )
 
@@ -53,6 +54,7 @@ func NewHandler(trips creator, producer publisher, log *slog.Logger, dlq string)
 }
 
 func (h *Handler) Handle(ctx context.Context, record *kgo.Record) error {
+	ctx = otel.GetTextMapPropagator().Extract(ctx, kafka.Headers{Record: record})
 	ctx, span := otel.Tracer("tripgo.kafka").Start(ctx, "consume", trace.WithSpanKind(trace.SpanKindConsumer), trace.WithAttributes(
 		attribute.String("messaging.destination.name", record.Topic),
 	))

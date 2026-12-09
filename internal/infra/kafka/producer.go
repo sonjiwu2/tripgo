@@ -91,6 +91,8 @@ func (p *Producer) Send(ctx context.Context, record *kgo.Record) error {
 	ctx, span := otel.Tracer("tripgo.kafka").Start(ctx, "publish", trace.WithSpanKind(trace.SpanKindProducer), trace.WithAttributes(destination))
 	defer span.End()
 
+	headers := Headers{Record: record}
+	otel.GetTextMapPropagator().Inject(ctx, headers)
 	ctx, cancel := context.WithTimeout(ctx, p.timeout)
 	defer cancel()
 

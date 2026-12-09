@@ -12,6 +12,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/propagation"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
@@ -21,12 +22,14 @@ import (
 )
 
 func TestTripCompletedEvent(t *testing.T) {
-	previousTracer := otel.GetTracerProvider()
+	previousTracer, previousPropagator := otel.GetTracerProvider(), otel.GetTextMapPropagator()
 	spans := tracetest.NewSpanRecorder()
 	tracer := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(spans))
 	otel.SetTracerProvider(tracer)
+	otel.SetTextMapPropagator(propagation.TraceContext{})
 	t.Cleanup(func() {
 		otel.SetTracerProvider(previousTracer)
+		otel.SetTextMapPropagator(previousPropagator)
 		_ = tracer.Shutdown(context.WithoutCancel(t.Context()))
 	})
 	ctx, parent := tracer.Tracer("test").Start(t.Context(), "finish")
@@ -66,6 +69,11 @@ func TestTripCompletedEvent(t *testing.T) {
 				t.Fatalf("headers = %+v", r.Headers)
 			}
 			published = trace.SpanContextFromContext(ctx)
+			incoming := otel.GetTextMapPropagator().Extract(t.Context(), headers)
+			if received := trace.SpanContextFromContext(incoming); received.SpanID() != published.SpanID() ||
+				received.TraceID() != parent.SpanContext().TraceID() || !received.IsRemote() {
+				t.Fatalf("traceparent = %s", headers.Get("traceparent"))
+			}
 			done(r, errors.New("broker unavailable"))
 		},
 	)

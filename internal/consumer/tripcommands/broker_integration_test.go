@@ -5,6 +5,7 @@ package tripcommands
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"io"
 	"log/slog"
 	"os"
@@ -18,6 +19,11 @@ import (
 	"github.com/pressly/goose/v3"
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kgo"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/propagation"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/sonjiwu2/tripgo/internal/config"
 	"github.com/sonjiwu2/tripgo/internal/infra/kafka"
@@ -39,6 +45,7 @@ func TestConsumerWithBroker(t *testing.T) {
 		t.Fatal("задайте BROKER_BROKERS и DATABASE_URL для интеграционного теста")
 	}
 	brokers := strings.Split(brokerList, ",")
+	traces := traceRecorder(t)
 	pool := openTestDB(t, ctx, dbURL)
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	repo := triprepo.New(pool, ioTimeout)
@@ -80,17 +87,23 @@ func TestConsumerWithBroker(t *testing.T) {
 	id, nextID, conflictID := uuid.NewString(), uuid.NewString(), uuid.NewString()
 	first := testCommand(id, user, driver, 100)
 	bad := []byte("{")
-	for _, record := range []*kgo.Record{
+	rootCtx, root := otel.Tracer("test").Start(ctx, "send command")
+	for i, record := range []*kgo.Record{
 		{Topic: topic, Key: []byte(driver), Value: first},
 		{Topic: topic, Key: []byte(driver), Value: first},
 		{Topic: topic, Key: []byte(driver), Value: bad},
 		{Topic: topic, Key: []byte(nextDriver), Value: testCommand(nextID, user, nextDriver, 0)},
 		{Topic: topic, Key: []byte(driver), Value: testCommand(conflictID, user, driver, 20)},
 	} {
-		if err := producer.Send(ctx, record); err != nil {
+		sendCtx := ctx
+		if i == 0 {
+			sendCtx = rootCtx
+		}
+		if err := producer.Send(sendCtx, record); err != nil {
 			t.Fatal(err)
 		}
 	}
+	root.End()
 
 	waitCommitted(t, ctx, admin, group, topic, 5)
 	checkTripCount(t, ctx, pool, driver, 1)
@@ -102,6 +115,7 @@ func TestConsumerWithBroker(t *testing.T) {
 		t.Fatalf("откат inbox для занятого водителя: exists=%v, err=%v", exists, err)
 	}
 	checkDLQ(t, ctx, brokers, dlq, topic, driver, bad)
+	checkTrace(t, traces.Ended(), root.SpanContext())
 }
 
 func openTestDB(t *testing.T, ctx context.Context, url string) *pgxpool.Pool {
@@ -225,4 +239,48 @@ func checkDLQ(t *testing.T, ctx context.Context, brokers []string, dlq, topic, d
 			t.Fatalf("DLQ = %+v", r)
 		}
 	}
+}
+
+func traceRecorder(t *testing.T) *tracetest.SpanRecorder {
+	t.Helper()
+	previousTracer, previousPropagator := otel.GetTracerProvider(), otel.GetTextMapPropagator()
+	recorder := tracetest.NewSpanRecorder()
+	tracer := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	otel.SetTracerProvider(tracer)
+	otel.SetTextMapPropagator(propagation.TraceContext{})
+	t.Cleanup(func() {
+		otel.SetTracerProvider(previousTracer)
+		otel.SetTextMapPropagator(previousPropagator)
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), ioTimeout)
+		defer cancel()
+		if err := tracer.Shutdown(ctx); err != nil && !errors.Is(err, context.Canceled) {
+			t.Error(err)
+		}
+	})
+	return recorder
+}
+
+func checkTrace(t *testing.T, spans []sdktrace.ReadOnlySpan, root trace.SpanContext) {
+	t.Helper()
+	var publish, consume trace.SpanContext
+	for _, s := range spans {
+		if s.SpanContext().TraceID() == root.TraceID() && s.Name() == "publish" && s.Parent().SpanID() == root.SpanID() {
+			publish = s.SpanContext()
+			break
+		}
+	}
+	for _, s := range spans {
+		if s.SpanContext().TraceID() == root.TraceID() && s.Name() == "consume" && publish.IsValid() &&
+			s.Parent().SpanID() == publish.SpanID() && s.Parent().IsRemote() {
+			consume = s.SpanContext()
+			break
+		}
+	}
+	for _, s := range spans {
+		if consume.IsValid() && s.SpanContext().TraceID() == root.TraceID() && s.Parent().SpanID() == consume.SpanID() &&
+			s.SpanKind() == trace.SpanKindClient && s.Name() == "query INSERT" {
+			return
+		}
+	}
+	t.Fatalf("нет цепочки publish -> consume -> PostgreSQL, publish=%s consume=%s", publish.SpanID(), consume.SpanID())
 }

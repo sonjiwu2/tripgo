@@ -12,6 +12,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
 	pushv1 "github.com/sonjiwu2/tripgo/internal/generated/push/v1"
@@ -46,6 +47,13 @@ func (g *Gateway) RequestPosition(ctx context.Context, driverID, tripID string) 
 	const method = pushv1.PushService_SendPush_FullMethodName
 	ctx, span := otel.Tracer("tripgo.push").Start(ctx, method, trace.WithSpanKind(trace.SpanKindClient))
 	defer span.End()
+
+	headers, _ := metadata.FromOutgoingContext(ctx)
+	if headers == nil {
+		headers = metadata.MD{}
+	}
+	otel.GetTextMapPropagator().Inject(ctx, telemetry.Metadata(headers))
+	ctx = metadata.NewOutgoingContext(ctx, headers)
 
 	started := time.Now()
 	_, err := g.client.SendPush(ctx, &pushv1.SendPushRequest{
