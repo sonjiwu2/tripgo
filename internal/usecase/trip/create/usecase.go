@@ -23,17 +23,7 @@ func New(repo tripRepository, tx txManager, log *slog.Logger, created counter) *
 }
 
 func (u *Usecase) Create(ctx context.Context, in model.Draft) (domaintrip.Trip, error) {
-	item, err := domaintrip.New(
-		uuid.NewString(),
-		in.UserID,
-		in.DriverID,
-		in.StartLatitude,
-		in.StartLongitude,
-		in.EndLatitude,
-		in.EndLongitude,
-		in.Price,
-		time.Now(),
-	)
+	item, err := newTrip(in)
 	if err != nil {
 		return domaintrip.Trip{}, err
 	}
@@ -45,7 +35,25 @@ func (u *Usecase) Create(ctx context.Context, in model.Draft) (domaintrip.Trip, 
 		return domaintrip.Trip{}, err
 	}
 
-	u.created.Add(ctx, 1)
-	u.log.InfoContext(ctx, "поездка создана", "trip_id", item.ID)
+	u.recordCreated(ctx, item.ID)
 	return item, nil
+}
+
+func newTrip(in model.Draft) (domaintrip.Trip, error) {
+	return domaintrip.New(
+		uuid.NewString(),
+		in.UserID,
+		in.DriverID,
+		in.StartLatitude,
+		in.StartLongitude,
+		in.EndLatitude,
+		in.EndLongitude,
+		in.Price,
+		time.Now(),
+	)
+}
+
+func (u *Usecase) recordCreated(ctx context.Context, id string) {
+	u.created.Add(ctx, 1)
+	u.log.InfoContext(ctx, "поездка создана", "trip_id", id)
 }
