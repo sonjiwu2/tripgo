@@ -63,7 +63,7 @@ func TestDLQ(t *testing.T) {
 			h, trips, producer := setup(t)
 			id, user, driver := uuid.NewString(), uuid.NewString(), uuid.NewString()
 			src := &kgo.Record{
-				Topic: "trip.commands.v1", Partition: 2, Offset: 17, Key: []byte(driver), Value: invalid,
+				Topic: "trip.commands.v1", Partition: 2, Offset: 17, Timestamp: time.Now().UTC(), Key: []byte(driver), Value: invalid,
 				Headers: []kgo.RecordHeader{{Key: "content-type", Value: []byte("application/json")}},
 			}
 			if tt.err != nil {
@@ -72,7 +72,7 @@ func TestDLQ(t *testing.T) {
 			}
 			sendErr := errors.New("broker unavailable")
 			producer.EXPECT().Send(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, item *kgo.Record) error {
-				if item.Topic != "trip.commands.v1.dlq" || !reflect.DeepEqual(item.Key, src.Key) || !reflect.DeepEqual(item.Value, src.Value) ||
+				if item.Topic != "trip.commands.v1.dlq" || !reflect.DeepEqual(item.Key, src.Key) || !reflect.DeepEqual(item.Value, src.Value) || !item.Timestamp.Equal(src.Timestamp) ||
 					!reflect.DeepEqual(item.Headers[:1], src.Headers) {
 					t.Fatalf("DLQ record = %+v", item)
 				}

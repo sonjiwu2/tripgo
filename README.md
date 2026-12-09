@@ -4,7 +4,7 @@
 
 ## Локальный запуск
 
-Нужны Go 1.25.4+, Docker и [tripgoctl](https://github.com/course-go-autumn-2026/course-infra). Для линтера нужен golangci-lint v2. На Windows команды запускаются из WSL2.
+Нужны Go 1.25.4+, Docker, protoc и [tripgoctl](https://github.com/course-go-autumn-2026/course-infra). Для линтера нужен golangci-lint v2. На Windows команды запускаются из WSL2.
 
 ```bash
 tripgoctl cluster start
@@ -14,7 +14,7 @@ make migrate
 make run
 ```
 
-`tripgoctl environment start` поднимает PostgreSQL, коллектор телеметрии и Push Service, и создаёт `.env`. `make migrate` и `make run` читают настройки из этого файла. `tripgoctl connect` показывает адреса сервисов, Grafana и Jaeger.
+`tripgoctl environment start` поднимает PostgreSQL, коллектор телеметрии, Push Service и Redpanda и создаёт `.env`. `make migrate` и `make run` читают настройки из этого файла. `tripgoctl connect` показывает адреса сервисов, Grafana, Jaeger и Redpanda Console.
 
 Проверить запуск можно через `GET /health` и `GET /ready`. Логи Push Service доступны через `tripgoctl environment logs push-service`.
 
@@ -26,7 +26,7 @@ make test-integration
 make lint
 ```
 
-`make test` запускает unit-тесты с `-race` и печатает покрытие домена и usecase. Для `make test-integration` нужен PostgreSQL из окружения. `make generate` обновляет OpenAPI-код и моки, `make migrate-down` откатывает последнюю миграцию.
+`make test` запускает unit-тесты с `-race` и печатает покрытие домена и usecase. Для `make test-integration` нужны PostgreSQL и брокер из окружения. `make generate` обновляет OpenAPI, protobuf и моки, `make migrate-down` откатывает последнюю миграцию.
 
 ## Архитектура
 
@@ -37,6 +37,8 @@ make lint
 | `cmd/trip-service`, `internal/container` | запуск, остановка и сборка зависимостей |
 | `internal/domain/trip`, `internal/model`, `internal/usecase` | правила поездок, модели и сценарии |
 | `internal/http`, `api` | ручки, middleware и сгенерированный HTTP-контракт |
+| `internal/grpc/trip`, `internal/generated` | gRPC-методы, interceptor’ы и сгенерированный protobuf-код |
+| `internal/consumer/tripcommands`, `internal/infra/kafka` | разбор команд, DLQ, чтение и публикация в Kafka |
 | `internal/repository`, `internal/infra`, `migrations` | запросы к PostgreSQL, транзакции, телеметрия и схема базы |
 | `internal/worker/positions`, `internal/gateway/push` | опрос поездок и клиент Push Service |
 
@@ -52,11 +54,11 @@ make lint
 
 На каждом тике сканер выбирает активные поездки, по которым давно нет координат. Если точек ещё не было, отсчёт идёт от `started_at`. Поездки читаются порциями от самых старых к свежим. Для следующей порции используется ключ `(время, id)` последней строки. Запрос использует индекс `trips_active_quiet_cursor_idx`.
 
-Воркер берёт самую старую задачу из очереди и один раз отправляет `REQUEST_POSITION` по HTTP. У поездки может быть только одна задача в очереди или в работе. Если приходит координата, ожидающая задача удаляется и учитывается как `cancelled`. Если координата так и не пришла, поездку можно снова выбрать на следующем тике.
+Воркер берёт самую старую задачу из очереди и один раз отправляет `REQUEST_POSITION` по gRPC. У поездки может быть только одна задача в очереди или в работе. Если приходит координата, ожидающая задача удаляется и учитывается как `cancelled`. Если координата так и не пришла, поездку можно снова выбрать на следующем тике.
 
 При полной очереди более старая задача вытесняет самую свежую. Если новая задача не старше неё, отбрасывается новая. В обоих случаях пишется `Warn` и растёт `tripgo.stale_checks{result="dropped"}`. На первом дропе сканер заканчивает текущий обход, а на следующем тике начинает выборку с начала.
 
-При остановке сервис сначала заканчивает HTTP-запросы, затем останавливает сканер. Воркеры разбирают очередь в пределах `SHUTDOWN_TIMEOUT`, после чего закрываются телеметрия, HTTP-клиент и пул базы.
+При остановке сервис сначала заканчивает HTTP- и gRPC-запросы. Затем consumer дорабатывает текущее сообщение в каждой занятой партиции, а воркеры координат разбирают очередь. Весь shutdown ограничен `SHUTDOWN_TIMEOUT`. После фоновых задач закрываются соединения с Push Service, брокером и базой.
 
 ### Настройки опроса
 
@@ -67,7 +69,7 @@ make lint
 | `POSITION_SCAN_BATCH_SIZE` | `100` | размер одной порции из базы |
 | `POSITION_WORKERS` | `4` | число воркеров |
 | `POSITION_QUEUE_SIZE` | `100` | сколько задач может ждать в очереди |
-| `PUSH_HTTP_URL` | из `.env` | адрес Push Service |
+| `PUSH_GRPC_ADDR` | из `.env` | адрес gRPC-сервера Push Service |
 | `PUSH_REQUEST_TIMEOUT` | `1s` | таймаут запроса в Push Service |
 | `SHUTDOWN_TIMEOUT` | `10s` в `.env.example` | общий бюджет остановки |
 
@@ -80,6 +82,60 @@ make lint
 - Сервер — `HTTP_ADDR`, `LOG_LEVEL`, `HTTP_READ_TIMEOUT`, `HTTP_READ_HEADER_TIMEOUT`, `HTTP_WRITE_TIMEOUT`, `HTTP_IDLE_TIMEOUT`.
 - База — `DATABASE_URL`, `DATABASE_MAX_CONNS`, `DATABASE_MIN_CONNS`, `DATABASE_MAX_CONN_LIFETIME`, `DATABASE_CONNECT_TIMEOUT`, `DATABASE_QUERY_TIMEOUT`.
 - Телеметрия — `OTEL_SERVICE_NAME`, `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_PROTOCOL`, `OTEL_RESOURCE_ATTRIBUTES`, `OTEL_TRACES_SAMPLER`.
+
+## gRPC и Kafka
+
+HTTP и gRPC используют одни сценарии. Проверьте gRPC через reflection и health check:
+
+```bash
+grpcurl -plaintext localhost:9091 list
+grpcurl -plaintext -d '{"service":"tripgo.trip.v1.TripService"}' localhost:9091 grpc.health.v1.Health/Check
+```
+
+| Метод `tripgo.trip.v1.TripService` | Что делает |
+|---|---|
+| `CreateTrip` | Создаёт поездку |
+| `GetTrip` | Отдаёт поездку по ID |
+| `FinishTrip` | Завершает поездку и отправляет событие |
+| `AddPosition` | Добавляет координату |
+| `ListPositions` | Отдаёт точки маршрута по времени записи и ID. Границы `from` и `to` включаются в результат, `limit=0` возвращает все подходящие точки |
+
+| Ошибка | Код gRPC | HTTP |
+|---|---|---|
+| Валидация | `INVALID_ARGUMENT` | 400 |
+| Поездка не найдена | `NOT_FOUND` | 404 |
+| Поездка завершена | `FAILED_PRECONDITION` | 409 |
+| У водителя есть активная поездка | `ALREADY_EXISTS` | 409 |
+| Внутренняя ошибка | `INTERNAL` | 500 |
+
+Push Service вызывается по одному gRPC-соединению с таймаутом `PUSH_REQUEST_TIMEOUT`. В логах и `rpc.client.duration` видны коды `UNAVAILABLE`, `DEADLINE_EXCEEDED` и `RESOURCE_EXHAUSTED`.
+
+### Топики
+
+| Топик | Ключ | Сообщение и заголовки |
+|---|---|---|
+| `trip.events.v1` | `trip_id` | JSON-событие `TripCompletedEvent`. Заголовки `event_type=trip.completed`, `event_id`, `content-type=application/json` |
+| `trip.commands.v1` | `driver_id` | JSON-команда `CreateTripCommand`. Заголовок `content-type=application/json`. Читает группа `trip-service` |
+| `trip.commands.v1.dlq` | Ключ исходной команды | Тело и исходные заголовки команды плюс `dlq.reason`, `dlq.error`, `dlq.original_topic`, `dlq.original_partition`, `dlq.original_offset`, `dlq.occurred_at` |
+
+Примеры сообщений есть в [контрактах событий](contracts/events/README.md). Опубликуйте в Redpanda Console валидную команду, затем её копию с тем же `command_id`. В БД останется одна поездка. Опубликуйте битый JSON и откройте `trip.commands.v1.dlq`, чтобы проверить тело и заголовки. После обработки `rpk group describe trip-service --brokers "$BROKER_BROKERS"` покажет нулевой лаг. [Пример сообщения в Redpanda Console](docs/screenshots/lab-04/dlq.png).
+
+Consumer обрабатывает партиции параллельно, а записи внутри партиции по порядку. Создание поездки и вставка в `processed_commands` идут в одной транзакции. Consumer фиксирует оффсет после коммита этой транзакции, распознанного дубля или успешной отправки в DLQ. Если запись в DLQ или коммит оффсета сорвались, consumer возобновляет чтение с последнего сохранённого оффсета. Поэтому запись в DLQ может повториться. Команда с ошибкой обработки сразу идёт в DLQ.
+
+Сервис отправляет событие после коммита завершённой поездки. Событие может потеряться при остановке процесса между коммитом и отправкой, при отмене запроса или при ошибке публикации. Поездка остаётся завершённой, клиент получает успешный ответ при доступном соединении, а ошибка публикации видна в логе и `tripgo.events.published{result="error"}`.
+
+### Настройки gRPC и Kafka
+
+| Переменная | Значение |
+|---|---|
+| `GRPC_ADDR` | Адрес сервера, в `.env.example` задан `:9091` |
+| `PUSH_GRPC_ADDR` | Адрес Push Service из `.env` |
+| `BROKER_BROKERS` | Адреса брокеров через запятую из `.env` |
+| `BROKER_REQUEST_TIMEOUT` | Таймаут публикации, коммита оффсетов и запроса лага, по умолчанию `3s` |
+| `TRIP_EVENTS_TOPIC` | `trip.events.v1` |
+| `TRIP_COMMANDS_TOPIC` | `trip.commands.v1` |
+| `TRIP_COMMANDS_DLQ_TOPIC` | `trip.commands.v1.dlq` |
+| `CONSUMER_GROUP` | `trip-service` |
 
 ## Мутационное тестирование (ЛР2)
 

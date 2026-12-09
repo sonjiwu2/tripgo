@@ -79,7 +79,10 @@ func (h *Handler) Handle(ctx context.Context, record *kgo.Record) error {
 func (h *Handler) reject(ctx context.Context, span trace.Span, source *kgo.Record, reason string, cause error) error {
 	span.RecordError(cause)
 	span.SetStatus(codes.Error, reason)
-	dead := &kgo.Record{Topic: h.dlq, Key: source.Key, Value: source.Value, Headers: append([]kgo.RecordHeader(nil), source.Headers...)}
+	dead := &kgo.Record{
+		Topic: h.dlq, Key: source.Key, Value: source.Value, Timestamp: source.Timestamp,
+		Headers: append([]kgo.RecordHeader(nil), source.Headers...),
+	}
 	dead.Headers = append(dead.Headers,
 		header("dlq.reason", reason),
 		header("dlq.error", cause.Error()),

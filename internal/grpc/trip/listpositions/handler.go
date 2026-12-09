@@ -37,7 +37,7 @@ func (h Handler) ListPositions(ctx context.Context, req *tripv1.ListPositionsReq
 	}
 	positions := make([]*tripv1.Position, 0)
 	for _, item := range items {
-		if item.RecordedAt.Before(from) || (!to.IsZero() && item.RecordedAt.After(to)) {
+		if (!from.IsZero() && item.RecordedAt.Before(from)) || (!to.IsZero() && item.RecordedAt.After(to)) {
 			continue
 		}
 		positions = append(positions, convert.Point(item))
