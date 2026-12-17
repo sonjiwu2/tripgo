@@ -127,6 +127,22 @@ func TestTripMethods(t *testing.T) {
 	}
 }
 
+func TestListPositionsZeroTimeBoundary(t *testing.T) {
+	f, _ := setup(t)
+	id := uuid.NewString()
+	zero := timestamppb.New(time.Time{})
+	now := timestamppb.Now()
+	f.reader.EXPECT().List(gomock.Any(), id).Return([]domaintrip.Point{{ID: 1, RecordedAt: time.Now().UTC()}}, nil)
+	got, err := f.client.ListPositions(t.Context(), &tripv1.ListPositionsRequest{TripId: id, To: zero})
+	if err != nil || len(got.GetPositions()) != 0 {
+		t.Fatalf("ListPositions = %v, %v", got, err)
+	}
+	_, err = f.client.ListPositions(t.Context(), &tripv1.ListPositionsRequest{TripId: id, From: now, To: zero})
+	if status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("ListPositions = %v", err)
+	}
+}
+
 func TestTripErrors(t *testing.T) {
 	f, _ := setup(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -152,7 +168,7 @@ func TestTripErrors(t *testing.T) {
 			f.saver.EXPECT().Save(gomock.Any(), id, gomock.Any(), gomock.Any(), gomock.Any()).Return(domaintrip.Point{}, wrapped)
 			f.reader.EXPECT().List(gomock.Any(), id).Return(nil, wrapped)
 
-			_, createErr := f.client.CreateTrip(ctx, &tripv1.CreateTripRequest{StartPoint: coords, EndPoint: coords})
+			_, createErr := f.client.CreateTrip(ctx, &tripv1.CreateTripRequest{UserId: id, DriverId: id, StartPoint: coords, EndPoint: coords})
 			_, getErr := f.client.GetTrip(ctx, &tripv1.GetTripRequest{TripId: id})
 			_, finishErr := f.client.FinishTrip(ctx, &tripv1.FinishTripRequest{TripId: id})
 			_, addErr := f.client.AddPosition(ctx, &tripv1.AddPositionRequest{TripId: id, Coordinates: coords})

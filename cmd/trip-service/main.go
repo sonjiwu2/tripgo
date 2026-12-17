@@ -107,12 +107,14 @@ func stopServers(ctx context.Context, app *container.App) error {
 
 	if err := app.Server.Shutdown(ctx); err != nil {
 		_ = app.Server.Close()
+		app.GRPC.Stop()
 		return err
 	}
 	select {
 	case <-grpcDone:
 		return nil
 	case <-ctx.Done():
+		app.GRPC.Stop()
 		return ctx.Err()
 	}
 }

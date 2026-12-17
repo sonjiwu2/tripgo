@@ -107,12 +107,21 @@ func TestWatchFinishDuringLookup(t *testing.T) {
 	defer cancel()
 	id := uuid.NewString()
 	f.getter.EXPECT().Get(gomock.Any(), id).DoAndReturn(func(context.Context, string) (domaintrip.Trip, error) {
+		for i := int64(1); i <= 8; i++ {
+			f.live.Publish(domaintrip.Point{ID: i, TripID: id})
+		}
 		f.live.CloseTrip(id)
-		return domaintrip.Trip{ID: id, Status: domaintrip.StatusActive}, nil
+		return domaintrip.Trip{ID: id, Status: domaintrip.StatusCompleted}, nil
 	})
 	stream, err := f.client.WatchTripPositions(ctx, &tripv1.WatchTripPositionsRequest{TripId: id})
 	if err != nil {
 		t.Fatal(err)
+	}
+	for i := int64(1); i <= 8; i++ {
+		point, err := stream.Recv()
+		if err != nil || point.GetId() != i {
+			t.Fatalf("точка %d = %v, %v", i, point, err)
+		}
 	}
 	if _, err := stream.Recv(); !errors.Is(err, io.EOF) {
 		t.Fatal(err)

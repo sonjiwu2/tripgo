@@ -9,7 +9,6 @@ import (
 
 	"github.com/twmb/franz-go/pkg/kgo"
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/health"
 
 	"github.com/sonjiwu2/tripgo/internal/config"
 	"github.com/sonjiwu2/tripgo/internal/consumer/tripcommands"
@@ -40,7 +39,7 @@ import (
 type App struct {
 	Server       *http.Server
 	GRPC         *grpc.Server
-	Health       *health.Server
+	Health       *tripgrpc.Health
 	Log          *slog.Logger
 	positions    *positions.Pool
 	live         *watch.Hub

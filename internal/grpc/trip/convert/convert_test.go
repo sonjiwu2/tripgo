@@ -18,11 +18,11 @@ func TestDraftAndTime(t *testing.T) {
 		}
 	}
 	item, err := convert.Draft(&tripv1.CreateTripRequest{
-		Price: 1, UserId: "user", DriverId: "driver",
+		Price: 1, UserId: "urn:uuid:11111111-1111-1111-1111-111111111111", DriverId: "{22222222-2222-2222-2222-222222222222}",
 		StartPoint: &tripv1.Coordinates{Latitude: 12, Longitude: 13},
 		EndPoint:   &tripv1.Coordinates{Latitude: 22, Longitude: 23},
 	})
-	if err != nil || item.StartLatitude != 12 || item.EndLongitude != 23 || item.Price != 1 || item.UserID != "user" {
+	if err != nil || item.StartLatitude != 12 || item.EndLongitude != 23 || item.Price != 1 || item.UserID != "11111111-1111-1111-1111-111111111111" || item.DriverID != "22222222-2222-2222-2222-222222222222" {
 		t.Fatalf("Draft = %+v, %v", item, err)
 	}
 	for _, stamp := range []*timestamppb.Timestamp{nil, timestamppb.New(time.Time{})} {

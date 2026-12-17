@@ -36,17 +36,26 @@ func TestSubscribersReceivePoint(t *testing.T) {
 
 func TestCloseTripStopsSubscriber(t *testing.T) {
 	live := New()
-	_, stop, leave := live.Subscribe(testTrip)
+	points, stop, leave := live.Subscribe(testTrip)
 	defer leave()
+	live.Publish(domaintrip.Point{ID: 1, TripID: testTrip})
 	live.CloseTrip(testTrip)
+	if point := <-points; point.ID != 1 {
+		t.Fatalf("точка = %+v", point)
+	}
+	if _, ok := <-points; ok {
+		t.Fatal("буфер не закрыт")
+	}
 	select {
 	case <-stop:
+		t.Fatal("завершение поездки оборвало подписку")
 	default:
-		t.Fatal("поток не закрыт")
 	}
-	if len(live.trips) != 0 {
-		t.Fatal("закрытая поездка осталась в подписках")
+	if live.Publish(domaintrip.Point{TripID: testTrip}) {
+		t.Fatal("завершённая подписка приняла точку")
 	}
+	live.Close()
+	<-stop
 }
 
 func TestSlowSubscriberIsDropped(t *testing.T) {

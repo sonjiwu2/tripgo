@@ -2,7 +2,6 @@ package kafka
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log/slog"
 	"time"
@@ -47,63 +46,67 @@ func (c *Consumer) Run(ctx context.Context) {
 }
 
 func (c *Consumer) consume(ctx context.Context) error {
+	work, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	workers := &partitionWorkers{items: make(map[int32]*partitionWorker)}
 	client, err := kgo.NewClient(kgo.SeedBrokers(c.brokers...),
 		kgo.ConsumerGroup(c.group), kgo.ConsumeTopics(c.topic),
 		kgo.DisableAutoCommit(), kgo.BlockRebalanceOnPoll(),
+		kgo.OnPartitionsRevoked(func(_ context.Context, client *kgo.Client, partitions map[string][]int32) {
+			workers.stop(partitions[c.topic])
+			client.ResumeFetchPartitions(partitions)
+		}),
+		kgo.OnPartitionsLost(func(_ context.Context, client *kgo.Client, partitions map[string][]int32) {
+			workers.stop(partitions[c.topic])
+			client.ResumeFetchPartitions(partitions)
+		}),
 	)
 	if err != nil {
 		return fmt.Errorf("не удалось создать consumer: %w", err)
 	}
 	defer client.CloseAllowingRebalance()
+	defer workers.stopAll()
 
-	for ctx.Err() == nil {
-		fetches := client.PollRecords(ctx, pollSize)
+	for work.Err() == nil {
+		fetches := client.PollRecords(work, pollSize)
 		if fetches.IsClientClosed() {
 			return nil
 		}
-		fetched := fetches.Records()
-		ready, processErr := c.processBatch(ctx, fetched)
-		commitErr := c.commit(context.WithoutCancel(ctx), client, ready)
+		fetches.EachPartition(func(partition kgo.FetchTopicPartition) {
+			if len(partition.Records) == 0 {
+				return
+			}
+			paused := map[string][]int32{partition.Topic: {partition.Partition}}
+			client.PauseFetchPartitions(paused)
+			workers.mu.Lock()
+			defer workers.mu.Unlock()
+			worker := workers.items[partition.Partition]
+			if worker == nil {
+				workerCtx, stop := context.WithCancel(work)
+				worker = &partitionWorker{batches: make(chan []*kgo.Record, 1), stop: stop, done: make(chan struct{})}
+				workers.items[partition.Partition] = worker
+				go c.runPartition(workerCtx, client, worker, paused, cancel)
+			}
+			worker.batches <- partition.Records
+		})
 		client.AllowRebalance()
-		if err := errors.Join(processErr, commitErr); err != nil {
-			return err
-		}
 
-		if fetchErrors := fetches.Errors(); ctx.Err() == nil && len(fetchErrors) > 0 {
+		if fetchErrors := fetches.Errors(); work.Err() == nil && len(fetchErrors) > 0 {
 			c.log.WarnContext(ctx, "ошибка чтения из брокера", "err", fetchErrors[0].Err)
-			if !c.wait(ctx) {
-				return nil
+			if !c.wait(work) {
+				break
 			}
 		}
 	}
-	return nil
+	if ctx.Err() != nil {
+		return nil
+	}
+	return context.Cause(work)
 }
 
 type partitionResult struct {
 	last *kgo.Record
 	err  error
-}
-
-func (c *Consumer) processBatch(ctx context.Context, records []*kgo.Record) ([]*kgo.Record, error) {
-	partitions := make(map[int32][]*kgo.Record)
-	for _, record := range records {
-		partitions[record.Partition] = append(partitions[record.Partition], record)
-	}
-
-	results := make(chan partitionResult, len(partitions))
-	for _, records := range partitions {
-		go func() { results <- c.processPartition(ctx, records) }()
-	}
-	ready := make([]*kgo.Record, 0, len(partitions))
-	var err error
-	for range partitions {
-		result := <-results
-		if result.last != nil {
-			ready = append(ready, result.last)
-		}
-		err = errors.Join(err, result.err)
-	}
-	return ready, err
 }
 
 func (c *Consumer) processPartition(ctx context.Context, records []*kgo.Record) partitionResult {
@@ -121,7 +124,7 @@ func (c *Consumer) processPartition(ctx context.Context, records []*kgo.Record) 
 	return result
 }
 
-func (c *Consumer) commit(ctx context.Context, client *kgo.Client, ready []*kgo.Record) error {
+func (c *Consumer) commit(ctx context.Context, client partitionClient, ready []*kgo.Record) error {
 	if len(ready) == 0 {
 		return nil
 	}

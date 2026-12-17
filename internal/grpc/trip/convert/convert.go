@@ -24,8 +24,16 @@ func Draft(req *tripv1.CreateTripRequest) (model.Draft, error) {
 	if start == nil || end == nil {
 		return model.Draft{}, &domaintrip.FieldError{Field: "points", Reason: "нужны координаты старта и финиша"}
 	}
+	user, err := uuid.Parse(req.GetUserId())
+	if err != nil {
+		return model.Draft{}, &domaintrip.FieldError{Field: "user_id", Reason: "некорректный id пользователя"}
+	}
+	driver, err := uuid.Parse(req.GetDriverId())
+	if err != nil {
+		return model.Draft{}, &domaintrip.FieldError{Field: "driver_id", Reason: "некорректный id водителя"}
+	}
 	return model.Draft{
-		UserID: req.GetUserId(), DriverID: req.GetDriverId(), Price: req.GetPrice(),
+		UserID: user.String(), DriverID: driver.String(), Price: req.GetPrice(),
 		StartLatitude: start.GetLatitude(), StartLongitude: start.GetLongitude(),
 		EndLatitude: end.GetLatitude(), EndLongitude: end.GetLongitude(),
 	}, nil

@@ -36,6 +36,90 @@ import (
 
 const ioTimeout = 3 * time.Second
 
+type blockedPartition struct {
+	ctx     context.Context
+	started chan struct{}
+	release chan struct{}
+}
+
+func (h blockedPartition) Handle(_ context.Context, record *kgo.Record) error {
+	if record.Partition != 0 {
+		return nil
+	}
+	close(h.started)
+	select {
+	case <-h.release:
+		return nil
+	case <-h.ctx.Done():
+		return h.ctx.Err()
+	}
+}
+
+func TestConsumerPollsWhileAnotherPartitionIsBusy(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	brokers := strings.Split(os.Getenv("BROKER_BROKERS"), ",")
+	client, err := kgo.NewClient(kgo.SeedBrokers(brokers...), kgo.RecordPartitioner(kgo.ManualPartitioner()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	admin := kadm.NewClient(client)
+	topic := "trip.partitions.test." + uuid.NewString()
+	created, err := admin.CreateTopics(ctx, 2, 1, nil, topic)
+	if err != nil || created[topic].Err != nil {
+		t.Fatalf("создание топика: %v, %v", err, created[topic].Err)
+	}
+	defer func() {
+		cleanup, stop := context.WithTimeout(context.Background(), ioTimeout)
+		defer stop()
+		_, _ = admin.DeleteGroups(cleanup, topic)
+		_, _ = admin.DeleteTopics(cleanup, topic)
+	}()
+	worker := blockedPartition{ctx: ctx, started: make(chan struct{}), release: make(chan struct{})}
+	consumer := kafka.NewConsumer(brokers, topic, topic, ioTimeout, worker, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	consumeCtx, stop := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() { defer close(done); consumer.Run(consumeCtx) }()
+	defer func() {
+		close(worker.release)
+		stop()
+		select {
+		case <-done:
+		case <-time.After(2 * ioTimeout):
+			t.Error("consumer не остановился")
+		}
+	}()
+	if err := client.ProduceSync(ctx, &kgo.Record{Topic: topic, Partition: 0, Value: []byte("slow")}).FirstErr(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-worker.started:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	for offset := int64(1); offset <= 2; offset++ {
+		if err := client.ProduceSync(ctx, &kgo.Record{Topic: topic, Partition: 1, Value: []byte("fast")}).FirstErr(); err != nil {
+			t.Fatal(err)
+		}
+		ticker := time.NewTicker(20 * time.Millisecond)
+		for {
+			offsets, err := admin.FetchOffsets(ctx, topic)
+			got, ok := offsets.Lookup(topic, 1)
+			if err == nil && ok && got.Err == nil && got.At == offset {
+				break
+			}
+			select {
+			case <-ticker.C:
+			case <-ctx.Done():
+				ticker.Stop()
+				t.Fatal("свободная партиция не сохранила оффсет", ctx.Err())
+			}
+		}
+		ticker.Stop()
+	}
+}
+
 func TestConsumerWithBroker(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()

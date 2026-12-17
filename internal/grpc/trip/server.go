@@ -5,7 +5,6 @@ import (
 
 	"go.opentelemetry.io/otel/metric"
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/health"
 	healthv1 "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/reflection"
 
@@ -42,7 +41,7 @@ type (
 	watchHandler  = watch.Handler
 )
 
-func New(log *slog.Logger, duration metric.Float64Histogram, created contract.Creator, loaded contract.Getter, finished contract.Finisher, saved contract.Saver, waiting contract.Waiting, listed contract.Reader, live *watch.Hub) (*grpc.Server, *health.Server) {
+func New(log *slog.Logger, duration metric.Float64Histogram, created contract.Creator, loaded contract.Getter, finished contract.Finisher, saved contract.Saver, waiting contract.Waiting, listed contract.Reader, live *watch.Hub) (*grpc.Server, *Health) {
 	server := grpc.NewServer(
 		grpc.ChainUnaryInterceptor(traceRequest, measure(duration), accessLog(log), recoverRequest(log), mapErrors(log)),
 		grpc.ChainStreamInterceptor(traceStream, observeStream(log, duration), recoverStream(log), mapStream(log)),
@@ -52,7 +51,7 @@ func New(log *slog.Logger, duration metric.Float64Histogram, created contract.Cr
 		finishHandler: finishHandler{Trips: finished}, addHandler: addHandler{Points: saved, Waiting: waiting},
 		listHandler: listHandler{Points: listed}, watchHandler: watchHandler{Trips: loaded, Live: live},
 	})
-	healthServer := health.NewServer()
+	healthServer := newHealth()
 	healthv1.RegisterHealthServer(server, healthServer)
 	healthServer.SetServingStatus(tripv1.TripService_ServiceDesc.ServiceName, healthv1.HealthCheckResponse_SERVING)
 	reflection.Register(server)

@@ -24,7 +24,7 @@ func (h Handler) ListPositions(ctx context.Context, req *tripv1.ListPositionsReq
 	if err != nil {
 		return nil, err
 	}
-	if !from.IsZero() && !to.IsZero() && from.After(to) {
+	if req.GetFrom() != nil && req.GetTo() != nil && from.After(to) {
 		return nil, &domaintrip.FieldError{Field: "from", Reason: "начало периода позже конца"}
 	}
 	limit := int(req.GetLimit())
@@ -37,7 +37,7 @@ func (h Handler) ListPositions(ctx context.Context, req *tripv1.ListPositionsReq
 	}
 	positions := make([]*tripv1.Position, 0)
 	for _, item := range items {
-		if (!from.IsZero() && item.RecordedAt.Before(from)) || (!to.IsZero() && item.RecordedAt.After(to)) {
+		if (req.GetFrom() != nil && item.RecordedAt.Before(from)) || (req.GetTo() != nil && item.RecordedAt.After(to)) {
 			continue
 		}
 		positions = append(positions, convert.Point(item))

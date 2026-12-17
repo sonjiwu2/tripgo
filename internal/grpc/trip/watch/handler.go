@@ -28,7 +28,7 @@ func (h Handler) WatchTripPositions(req *tripv1.WatchTripPositionsRequest, strea
 		return err
 	}
 	if item.Status == domaintrip.StatusCompleted {
-		return nil
+		h.Live.CloseTrip(id)
 	}
 
 	var sending chan error
@@ -42,7 +42,10 @@ func (h Handler) WatchTripPositions(req *tripv1.WatchTripPositionsRequest, strea
 			return status.FromContextError(stream.Context().Err()).Err()
 		case <-stop:
 			return nil
-		case point := <-incoming:
+		case point, ok := <-incoming:
+			if !ok {
+				return nil
+			}
 			done := make(chan error, 1)
 			sending = done
 			msg := convert.Point(point)

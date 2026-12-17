@@ -15,9 +15,10 @@ type Hub struct {
 }
 
 type sub struct {
-	points chan domaintrip.Point
-	stop   chan struct{}
-	closed bool
+	points   chan domaintrip.Point
+	stop     chan struct{}
+	closed   bool
+	finished bool
 }
 
 func New() *Hub {
@@ -49,6 +50,9 @@ func (h *Hub) Publish(point domaintrip.Point) bool {
 	}
 	sent := false
 	for s := range h.trips[point.TripID] {
+		if s.finished {
+			continue
+		}
 		select {
 		case s.points <- point:
 			sent = true
@@ -64,9 +68,11 @@ func (h *Hub) CloseTrip(id string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	for s := range h.trips[id] {
-		s.kill()
+		if !s.finished {
+			s.finished = true
+			close(s.points)
+		}
 	}
-	delete(h.trips, id)
 }
 
 func (h *Hub) Close() {
