@@ -24,12 +24,11 @@ func (h traceHandler) Enabled(ctx context.Context, level slog.Level) bool {
 func (h traceHandler) Handle(ctx context.Context, rec slog.Record) error {
 	span := trace.SpanFromContext(ctx)
 	sc := span.SpanContext()
+	var traceID, spanID string
 	if sc.IsValid() {
-		rec.AddAttrs(
-			slog.String("trace_id", sc.TraceID().String()),
-			slog.String("span_id", sc.SpanID().String()),
-		)
+		traceID, spanID = sc.TraceID().String(), sc.SpanID().String()
 	}
+	rec.AddAttrs(slog.String("trace_id", traceID), slog.String("span_id", spanID))
 	return h.next.Handle(ctx, rec)
 }
 
