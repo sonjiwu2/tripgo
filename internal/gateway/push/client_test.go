@@ -1,80 +1,58 @@
-package push_test
+package push
 
 import (
 	"context"
-	"encoding/json"
-	"io"
-	"net/http"
-	"net/http/httptest"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"go.opentelemetry.io/otel/metric/noop"
+	"go.uber.org/mock/gomock"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
-	"github.com/sonjiwu2/tripgo/internal/gateway/push"
+	pushv1 "github.com/sonjiwu2/tripgo/internal/generated/push/v1"
 )
 
-func TestRequestPositionAccepted(t *testing.T) {
-	driver := uuid.NewString()
-	tripID := uuid.NewString()
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/v1/push" {
-			t.Fatalf("path %s", r.URL.Path)
-		}
-		raw, err := io.ReadAll(r.Body)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var body struct {
-			RequestID   string            `json:"request_id"`
-			RecipientID string            `json:"recipient_id"`
-			Kind        string            `json:"kind"`
-			Data        map[string]string `json:"data"`
-		}
-		if err = json.Unmarshal(raw, &body); err != nil {
-			t.Fatal(err)
-		}
-		if body.RecipientID != driver || body.Kind != "REQUEST_POSITION" || body.Data["trip_id"] != tripID {
-			t.Fatalf("body %+v", body)
-		}
-		if body.RequestID == "" {
-			t.Fatal("empty request id")
-		}
-		w.WriteHeader(http.StatusAccepted)
-	}))
-	defer srv.Close()
+func TestRequestPosition(t *testing.T) {
+	for _, code := range []codes.Code{codes.OK, codes.Unavailable, codes.DeadlineExceeded, codes.ResourceExhausted} {
+		t.Run(code.String(), func(t *testing.T) {
+			client := NewMockPushServiceClient(gomock.NewController(t))
+			gateway := &Gateway{client: client, timeout: time.Second, duration: noop.Float64Histogram{}}
+			client.EXPECT().SendPush(gomock.Any(), gomock.Any()).DoAndReturn(
+				func(ctx context.Context, req *pushv1.SendPushRequest, _ ...grpc.CallOption) (*pushv1.SendPushResponse, error) {
+					deadline, ok := ctx.Deadline()
+					if !ok || time.Until(deadline) > gateway.timeout {
+						t.Error("вызов без нужного таймаута")
+					}
+					if _, err := uuid.Parse(req.GetRequestId()); err != nil {
+						t.Error(err)
+					}
+					if req.GetKind() != pushv1.PushKind_PUSH_KIND_REQUEST_POSITION || req.GetRecipientId() != "driver" ||
+						req.GetData()["trip_id"] != "trip" {
+						t.Errorf("SendPush = %v", req)
+					}
+					return &pushv1.SendPushResponse{}, status.Error(code, code.String())
+				},
+			)
+			if err := gateway.RequestPosition(t.Context(), "driver", "trip"); status.Code(err) != code {
+				t.Fatalf("RequestPosition = %v, ожидаю %v", err, code)
+			}
+		})
+	}
+}
 
-	gw := push.New(srv.URL, time.Second)
-	defer gw.Close()
-	if err := gw.RequestPosition(context.Background(), driver, tripID); err != nil {
+func TestRequestPositionTimeout(t *testing.T) {
+	client := NewMockPushServiceClient(gomock.NewController(t))
+	gateway := &Gateway{client: client, timeout: time.Millisecond, duration: noop.Float64Histogram{}}
+	client.EXPECT().SendPush(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(ctx context.Context, _ *pushv1.SendPushRequest, _ ...grpc.CallOption) (*pushv1.SendPushResponse, error) {
+			<-ctx.Done()
+			return nil, status.FromContextError(ctx.Err()).Err()
+		},
+	)
+	if err := gateway.RequestPosition(t.Context(), "driver", "trip"); status.Code(err) != codes.DeadlineExceeded {
 		t.Fatal(err)
-	}
-}
-
-func TestRequestPositionStatus(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusServiceUnavailable)
-		_, _ = w.Write([]byte(`{"ok":false}`))
-	}))
-	defer srv.Close()
-
-	gw := push.New(srv.URL, time.Second)
-	defer gw.Close()
-	err := gw.RequestPosition(context.Background(), uuid.NewString(), uuid.NewString())
-	if err == nil || err.Error() != "push ответил кодом 503" {
-		t.Fatalf("err %v", err)
-	}
-}
-
-func TestRequestPositionTransport(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
-	url := srv.URL
-	srv.Close()
-
-	gw := push.New(url, 200*time.Millisecond)
-	defer gw.Close()
-	err := gw.RequestPosition(context.Background(), uuid.NewString(), uuid.NewString())
-	if err == nil {
-		t.Fatal("expected transport error")
 	}
 }

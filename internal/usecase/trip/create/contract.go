@@ -6,9 +6,13 @@ import (
 	domaintrip "github.com/sonjiwu2/tripgo/internal/domain/trip"
 )
 
-//go:generate go tool mockgen -source contract.go -destination mocks_test.go -package create_test -mock_names tripRepository=MockTripRepository,txManager=MockTxManager,counter=MockCounter
+//go:generate go tool mockgen -source contract.go -destination mocks_test.go -package create_test -mock_names tripRepository=MockTripRepository,txManager=MockTxManager,counter=MockCounter,inbox=MockInbox
 
 type (
+	inbox interface {
+		RememberCommand(context.Context, string, string) (bool, error)
+	}
+
 	tripRepository interface {
 		Save(ctx context.Context, item domaintrip.Trip) error
 	}
